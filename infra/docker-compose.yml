@@ -10,7 +10,7 @@ services:
   llama-server:
     logging: *default-logging
     # Fixada pelo digest (build de 17/11/2026): a tag "server" e movel e quebraria a reprodutibilidade
-    image: ghcr.io/ggml-org/llama.cpp:server@sha256:df64ba4823d816624f4e14e6e79da6d1f876925905a7a4fb72a1ec868d5b5959
+    image: ghcr.io/ggml-org/llama.cpp:server@sha256:a43fd2e2f8bb0caf7cf5ba80cbd017e4ba350ee72cfa91dcde8777b6950b444b
     container_name: arborgrid-llama
     profiles:
       - llm
