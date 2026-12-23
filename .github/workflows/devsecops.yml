@@ -23,11 +23,64 @@ jobs:
   test-and-secrets-scan:
     name: Pytest, Gitleaks e Semgrep SAST
     runs-on: ubuntu-24.04
+    outputs:
+      build_image: ${{ steps.changes.outputs.build_image }}
+      deploy_vm: ${{ steps.changes.outputs.deploy_vm }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+
+      - name: Detect deploy-relevant changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          build=false
+          deploy=false
+          changed=""
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            changed="$(git diff --name-only "${PR_BASE_SHA}...${HEAD_SHA}")" || { build=true; deploy=true; }
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            changed="$(git diff --name-only "${PUSH_BEFORE_SHA}" "${HEAD_SHA}")" || { build=true; deploy=true; }
+          else
+            build=true
+            deploy=true
+          fi
+
+          if [ -n "$changed" ]; then
+            echo "Changed files:"
+            echo "$changed"
+            while IFS= read -r path; do
+              [ -z "$path" ] && continue
+              case "$path" in
+                webapp/*|arborgrid-vision/models/segformer_v3_int8_dyn_matmul.onnx)
+                  build=true
+                  deploy=true
+                  ;;
+                infra/terraform/*)
+                  build=true
+                  ;;
+                infra/*.md)
+                  ;;
+                infra/*)
+                  build=true
+                  deploy=true
+                  ;;
+                .github/workflows/devsecops.yml|*Dockerfile*|*.tf)
+                  build=true
+                  ;;
+              esac
+            done <<< "$changed"
+          fi
+
+          echo "build_image=${build}" | tee -a "$GITHUB_OUTPUT"
+          echo "deploy_vm=${deploy}" | tee -a "$GITHUB_OUTPUT"
 
       - name: Gitleaks Secret Scan
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
@@ -82,6 +135,7 @@ jobs:
   container-and-iac-security:
     name: Docker Build & Trivy Scan
     needs: test-and-secrets-scan
+    if: needs.test-and-secrets-scan.outputs.build_image == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -131,7 +185,7 @@ jobs:
           severity: "CRITICAL,HIGH"
 
       - name: Authenticate to Google Cloud (Workload Identity Federation)
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.test-and-secrets-scan.outputs.deploy_vm == 'true'
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
@@ -139,13 +193,13 @@ jobs:
           project_id: ${{ vars.GCP_PROJECT_ID }}
 
       - name: Setup gcloud CLI
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.test-and-secrets-scan.outputs.deploy_vm == 'true'
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
       # Publica a MESMA imagem que o Trivy escaneou e repassa o digest imutavel ao deploy
       - name: Push scanned image to Artifact Registry
         id: push
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.test-and-secrets-scan.outputs.deploy_vm == 'true'
         run: |
           gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
           docker push "${{ steps.meta.outputs.repo }}:${{ github.sha }}"
@@ -155,8 +209,11 @@ jobs:
 
   deploy-to-vm:
     name: Deploy Automatico VM (IAP + Docker Compose)
-    needs: container-and-iac-security
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [test-and-secrets-scan, container-and-iac-security]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'push' &&
+      needs.test-and-secrets-scan.outputs.deploy_vm == 'true'
     runs-on: ubuntu-24.04
     concurrency:
       group: deploy-production
